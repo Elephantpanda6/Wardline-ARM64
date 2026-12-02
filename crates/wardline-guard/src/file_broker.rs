@@ -150,33 +150,48 @@ pub(crate) fn check_denied_prefixes(
     candidate: &str,
 ) -> Result<(), BrokerError> {
     let cand_lc = candidate.to_ascii_lowercase();
-    for denied in &policy.denied_prefixes_raw_lc {
-        if matches_denied_prefix(&cand_lc, denied) {
+    let check_entry = |raw_entry: &str, label: &str| -> Result<(), BrokerError> {
+        let entry_norm = normalize_host_lexical_path(raw_entry)
+            .unwrap_or_else(|_| raw_entry.to_string());
+        let entry_lc = entry_norm.to_ascii_lowercase();
+        let raw_lc = raw_entry.to_ascii_lowercase();
+        if matches_denied_prefix(&cand_lc, &raw_lc)
+            || matches_denied_prefix(&cand_lc, &entry_lc)
+            || is_host_prefix_match(candidate, &entry_norm)
+        {
             return Err(BrokerError::Denied(format!(
-                "path hits denied prefix '{denied}'"
+                "path hits {label} '{raw_entry}'"
             )));
         }
-        if !denied.contains(':') && !denied.starts_with('\\') && !denied.starts_with('/') {
-            let joined = base_dir.join(denied);
+        if !raw_entry.contains(':') && !raw_entry.starts_with('\\') && !raw_entry.starts_with('/') {
+            let joined = base_dir.join(raw_entry);
             if let Ok(anchored) = normalize_host_lexical_path(&joined.to_string_lossy()) {
                 if is_host_prefix_match(candidate, &anchored) {
                     return Err(BrokerError::Denied(format!(
-                        "path hits denied prefix '{denied}'"
+                        "path hits {label} '{raw_entry}'"
                     )));
                 }
             }
             if let Ok(canon_base) = canonicalize_existing_path_no_follow(base_dir) {
                 if let Ok(anchored_canon) =
-                    normalize_host_lexical_path(&canon_base.join(denied).to_string_lossy())
+                    normalize_host_lexical_path(&canon_base.join(raw_entry).to_string_lossy())
                 {
                     if is_host_prefix_match(candidate, &anchored_canon) {
                         return Err(BrokerError::Denied(format!(
-                            "path hits denied prefix '{denied}'"
+                            "path hits {label} '{raw_entry}'"
                         )));
                     }
                 }
             }
         }
+        Ok(())
+    };
+
+    for forbidden in &policy.manifest.operator_forbid.paths {
+        check_entry(forbidden, "operator_forbid path")?;
+    }
+    for denied in &policy.denied_prefixes_raw_lc {
+        check_entry(denied, "denied prefix")?;
     }
     Ok(())
 }
@@ -301,6 +316,33 @@ pub fn broker_write(
     append: bool,
     now_unix: u64,
 ) -> Result<BrokerWriteResult, BrokerError> {
+    broker_write_with_provenance(
+        policy,
+        base_dir,
+        approvals,
+        approval_ticket_id,
+        raw_path,
+        content,
+        append,
+        now_unix,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn broker_write_with_provenance(
+    policy: &CompiledPolicy,
+    base_dir: &Path,
+    approvals: Option<&ApprovalStore>,
+    approval_ticket_id: Option<Uuid>,
+    raw_path: &str,
+    content: &[u8],
+    append: bool,
+    now_unix: u64,
+    provenance_digest_bytes: Option<&[u8]>,
+    require_approval_for_taint: bool,
+) -> Result<BrokerWriteResult, BrokerError> {
     let (candidate, _) = anchor_user_path(raw_path, base_dir)?;
     check_denied_prefixes(policy, base_dir, &candidate)?;
 
@@ -353,9 +395,32 @@ pub fn broker_write(
     let synthetic_action = ActionRequest::FsWrite {
         path: canonical_target.clone(),
     };
-    let decision = if policy.manifest.approvals.require_on_write {
+    let decision = if require_approval_for_taint {
+        Decision::RequireApproval {
+            reason: "session tainted by untrusted provenance; explicit approval required for write".into(),
+            scope_key: format!("taint:fs_write:{}", canonical_target.to_ascii_lowercase()),
+        }
+    } else if policy.manifest.approvals.require_on_write {
         Decision::RequireApproval {
             reason: "manifest requires explicit approval for filesystem writes".into(),
+            scope_key: format!("fs_write:{}", canonical_target.to_ascii_lowercase()),
+        }
+    } else if let Some(rule) = policy.manifest.approvals.require_for.iter().find(|r| {
+        (r.action.eq_ignore_ascii_case("fs_write") || r.action.eq_ignore_ascii_case("fs.write"))
+            && (r.paths.is_empty()
+                || r.paths.iter().any(|p| {
+                    let norm_p = normalize_host_lexical_path(p).unwrap_or_else(|_| p.clone());
+                    is_host_prefix_match(&canonical_target, &norm_p)
+                        || normalize_host_lexical_path(&base_dir.join(p).to_string_lossy())
+                            .map(|a| is_host_prefix_match(&canonical_target, &a))
+                            .unwrap_or(false)
+                }))
+    }) {
+        Decision::RequireApproval {
+            reason: rule
+                .reason
+                .clone()
+                .unwrap_or_else(|| "policy approval rule requires approval for filesystem write".into()),
             scope_key: format!("fs_write:{}", canonical_target.to_ascii_lowercase()),
         }
     } else {
@@ -365,9 +430,15 @@ pub fn broker_write(
         let store = approvals.ok_or_else(|| {
             BrokerError::Denied("write requires approval but no ApprovalStore is active".into())
         })?;
-        let mut binding = Vec::with_capacity(1 + content.len());
+        let mut binding = zeroize::Zeroizing::new(Vec::with_capacity(
+            1 + content.len() + provenance_digest_bytes.map_or(0, |d| 1 + d.len()),
+        ));
         binding.push(u8::from(append));
         binding.extend_from_slice(content);
+        if let Some(prov) = provenance_digest_bytes {
+            binding.push(0);
+            binding.extend_from_slice(prov);
+        }
         let digest = compute_bound_action_digest(
             &synthetic_action,
             &policy.manifest.name,
